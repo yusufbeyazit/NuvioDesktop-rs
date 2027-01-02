@@ -51,6 +51,7 @@ struct Server {
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     allow_page: Arc<AtomicBool>,
+    updated_manifest: Arc<AtomicBool>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -75,6 +76,8 @@ impl Server {
         let running = stop.clone();
         let allow_page = Arc::new(AtomicBool::new(!paged));
         let can_page = Arc::clone(&allow_page);
+        let updated_manifest = Arc::new(AtomicBool::new(false));
+        let updated = Arc::clone(&updated_manifest);
         let worker = std::thread::spawn(move || {
             let rgba = image::RgbaImage::from_pixel(120, 180, image::Rgba([82, 151, 196, 255]));
             let mut poster = std::io::Cursor::new(Vec::new());
@@ -118,7 +121,12 @@ impl Server {
                     continue;
                 }
                 let data = if path == "/manifest.json" {
-                    json("fixture.search", "Fixture catalog", false).into_bytes()
+                    let name = if updated.load(Ordering::Acquire) {
+                        "Updated catalog"
+                    } else {
+                        "Fixture catalog"
+                    };
+                    json("fixture.search", name, false).into_bytes()
                 } else if path == "/delete-fixture/manifest.json" {
                     serde_json::json!({
                         "id":"fixture.nav","name":"Fixture catalog","version":"1.0.0",
@@ -188,6 +196,7 @@ impl Server {
             stop,
             worker: Some(worker),
             allow_page,
+            updated_manifest,
         }
     }
     fn queried(&self, fragment: &str) -> bool {
@@ -204,6 +213,7 @@ fn action<R>(
     })
     .unwrap()
 }
+#[track_caller]
 fn wait(
     app: &mut HeadlessAppContext,
     win: WindowHandle<Player>,
@@ -679,50 +689,53 @@ fn real_desktop_search_and_addon_management() {
     wait(&mut app, win, "approved tracking installation", |a| {
         matches!(a.page, Page::Section(Section::Addons)) && a.addons.len() == 2 && !a.loading
     });
-    assert!(
-        data.addon_list().unwrap()[1]
-            .manifest
-            .as_ref()
-            .unwrap()
-            .is_tracking_addon()
-    );
+    let tracking = format!("{}/tracking/manifest.json", server.base);
+    let ordinary = format!("{}/manifest.json", server.base);
+    let mut expected = data.addon_list().unwrap();
+    assert_eq!(expected[0].manifest_url, ordinary);
+    assert_eq!(expected[1].manifest_url, tracking);
+    assert!(expected[1].manifest.as_ref().unwrap().is_tracking_addon());
+    assert!(expected[1].enabled);
+
+    // Both toggle and reorder update the visible list before the queued write completes.
+    expected[1].enabled = false;
     action(&mut app, win, |v, cx| {
         let selected = v.app().addons[1].clone();
         v.toggle_addon(selected, cx)
     });
     wait(&mut app, win, "toggle persisted", |a| {
-        a.addons.len() == 2 && !a.addons[1].enabled
+        a.addons == expected && data.addon_list().unwrap() == expected
     });
-    assert!(!data.addon_list().unwrap()[1].enabled);
-    let tracking = format!("{}/tracking/manifest.json", server.base);
-    let ordinary = format!("{}/manifest.json", server.base);
+    expected.swap(0, 1);
     action(&mut app, win, |v, cx| v.reorder_addon(tracking.clone(), true, cx));
     wait(&mut app, win, "persistent reorder", |a| {
-        !a.loading && a.addons.first().is_some_and(|x| x.manifest_url == tracking)
+        !a.loading && a.addons == expected && data.addon_list().unwrap() == expected
     });
-    assert_eq!(data.addon_list().unwrap()[0].manifest_url, tracking);
+    // The order already matches before refresh. Wait for the new manifest before removing a row.
+    expected[1].manifest.as_mut().unwrap().name = "Updated catalog".into();
+    server.updated_manifest.store(true, Ordering::Release);
     action(&mut app, win, |v, cx| {
         v.refresh_native_addon(ordinary.clone(), cx)
     });
     wait(&mut app, win, "refresh preserves order", |a| {
-        !a.loading && a.addons[0].manifest_url == tracking
+        !a.loading && a.addons == expected && data.addon_list().unwrap() == expected
     });
+    expected.remove(0);
     action(&mut app, win, |v, cx| {
         let mut rows = v.app().addons.iter();
         let row = rows.find(|row| row.manifest_url == tracking).unwrap();
-        let expected = nuvio_storage::StoredAddon {
+        let selected = nuvio_storage::StoredAddon {
             manifest_url: row.manifest_url.clone(),
             manifest: row.manifest.clone(),
             user_set_name: row.user_set_name.clone(),
             enabled: row.enabled,
         };
         v.drop_setting_dialog(cx);
-        v.remove_addon(expected, cx);
+        v.remove_addon(selected, cx);
     });
     wait(&mut app, win, "confirmed removal", |a| {
-        !a.loading && a.addons.len() == 1
+        !a.loading && a.addons == expected && data.addon_list().unwrap() == expected
     });
-    assert_eq!(data.addon_list().unwrap()[0].manifest_url, ordinary);
 }
 
 fn catalog_press(app: &mut HeadlessAppContext, win: WindowHandle<Player>, key: &'static str) {
