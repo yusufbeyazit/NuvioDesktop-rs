@@ -63,7 +63,7 @@ fn play(m: &Arc<MetaDetails>, a: &Desktop, cx: &Context<Player>) -> Stateful<Div
     // A shuffled series without an episode left first asks for others.
     let choose =
         a.details.series_action.is_none() && a.details.shuffle.is_some_and(|settings| settings.enabled);
-    let ready = a.details.target.is_some() || choose;
+    let ready = (a.details.target.is_some() && a.details.can_play) || choose;
     let label: gpui::SharedString = if !ready {
         tr(cx, "playback_unavailable", "Playback unavailable").into()
     } else if choose {
@@ -111,7 +111,7 @@ fn play(m: &Arc<MetaDetails>, a: &Desktop, cx: &Context<Player>) -> Stateful<Div
             .cursor_pointer()
             .on_click(cx.listener(|v, _, _, cx| v.choose_shuffled(cx)));
     }
-    let Some(video) = a.details.target.clone() else {
+    let Some(video) = a.details.target.clone().filter(|_| a.details.can_play) else {
         return button;
     };
     let (title, held) = (m.clone(), (m.clone(), video.clone()));
@@ -127,7 +127,7 @@ fn play(m: &Arc<MetaDetails>, a: &Desktop, cx: &Context<Player>) -> Stateful<Div
         .child(zoom_menu::measure(bounds.clone()))
         .on_click(cx.listener(move |v, _, _, cx| clicked(v, cx)));
     // Held, it shows every source of a profile that has the app choose one.
-    let choosing = a.data.as_ref().is_some_and(|data| data.chooses_sources());
+    let choosing = a.details.can_stream && a.data.as_ref().is_some_and(|data| data.chooses_sources());
     let button = if choosing {
         zoom_menu::opens(
             button,

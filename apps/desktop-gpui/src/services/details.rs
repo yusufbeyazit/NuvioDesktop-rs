@@ -18,6 +18,10 @@ pub(crate) struct DetailsState {
     /// The title is being watched again, on Simkl.
     pub rewatching: bool,
     pub target: Option<String>,
+    /// `PlaybackAvailability.canPlay`: whether the target can stream or play from a download.
+    pub can_play: bool,
+    /// `PlaybackAvailability.canStream`: whether the target has at least one streaming source.
+    pub can_stream: bool,
     /// The episode the play button opens and whether it resumes, follows or starts there.
     pub series_action: Option<SeriesPrimaryAction>,
     pub movie_resume: bool,
@@ -100,6 +104,11 @@ impl Data {
         } else {
             None
         };
+        let can_stream = target.as_deref().is_some_and(|video| self.can_stream(m, video));
+        let can_play = can_stream
+            || target
+                .as_deref()
+                .is_some_and(|video| self.downloaded(m, video).is_some());
         let movie_resume = !series
             && entries.iter().any(|e| {
                 e.parent_meta_id == m.id
@@ -114,6 +123,8 @@ impl Data {
             rewatched_episodes,
             rewatching: title.has_active_rewatch,
             target,
+            can_play,
+            can_stream,
             series_action,
             movie_resume,
             shuffle,
@@ -312,6 +323,78 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(data.details_state(&unreleased).unwrap().target, None);
+    }
+
+    #[test]
+    fn playback_availability_tracks_compatible_sources() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let data = Data::new(db, 1, 1).unwrap();
+        let mut film = MetaDetails {
+            id: "tt0000001".into(),
+            kind: "movie".into(),
+            name: "Film".into(),
+            ..Default::default()
+        };
+        let state = data.details_state(&film).unwrap();
+        assert_eq!(state.target.as_deref(), Some("tt0000001"));
+        assert!(!state.can_stream && !state.can_play);
+
+        let tv_addon = nuvio_addons::parse_manifest(
+            "https://addon.invalid/tv/manifest.json",
+            r#"{"id":"org.test.tv","name":"TV","version":"1.0.0","resources":["stream"],"types":["tv"],"idPrefixes":["live_"]}"#,
+        )
+        .unwrap();
+        data.addons().install_inspected(tv_addon, true).unwrap();
+        let state = data.details_state(&film).unwrap();
+        assert!(!state.can_stream && !state.can_play);
+
+        film.videos.push(MetaVideo {
+            id: "tt0000001".into(),
+            streams: vec![nuvio_core::streams::StreamItem {
+                url: Some("https://cdn.invalid/film.mp4".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let state = data.details_state(&film).unwrap();
+        assert!(state.can_stream && state.can_play);
+
+        film.videos.clear();
+        let movie_series_addon = nuvio_addons::parse_manifest(
+            "https://addon.invalid/series/manifest.json",
+            r#"{"id":"org.test.series","name":"Series","version":"1.0.0","resources":["stream"],"types":["series","movie"]}"#,
+        )
+        .unwrap();
+        data.addons().install_inspected(movie_series_addon, true).unwrap();
+        let state = data.details_state(&film).unwrap();
+        assert!(state.can_stream && state.can_play);
+
+        let unreleased = MetaDetails {
+            id: "upcoming-show".into(),
+            kind: "series".into(),
+            name: "Upcoming".into(),
+            videos: vec![MetaVideo {
+                id: "future-ep".into(),
+                available: true,
+                season: Some(1),
+                episode: Some(1),
+                released: Some("2099-01-01".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = data.details_state(&unreleased).unwrap();
+        assert_eq!(state.target, None);
+        assert!(!state.can_stream && !state.can_play);
+
+        let server_item = MetaDetails {
+            id: "srv1:missing:item".into(),
+            kind: "movie".into(),
+            name: "Private".into(),
+            ..Default::default()
+        };
+        let state = data.details_state(&server_item).unwrap();
+        assert!(!state.can_stream);
     }
 }
 

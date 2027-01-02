@@ -579,6 +579,47 @@ fn settled(group: Group) -> watch::Receiver<State> {
 }
 
 impl Data {
+    /// `PlaybackAvailability.canStream`: whether any configured source can stream this video.
+    pub(crate) fn can_stream(&self, meta: &MetaDetails, video: &str) -> bool {
+        if ServerItemRef::is_server_id(Some(&meta.id)) || ServerItemRef::is_server_id(Some(video)) {
+            return ServerItemRef::parse(Some(&meta.id))
+                .zip(ServerItemRef::parse(Some(video)))
+                .is_some_and(|(parent, item)| {
+                    parent.connection_id == item.connection_id
+                        && !self
+                            .tracking()
+                            .server_sources(&meta.kind, video, None, None)
+                            .is_empty()
+                });
+        }
+        if !embedded_streams(meta, video).is_empty() {
+            return true;
+        }
+        if self
+            .addons()
+            .active_addons()
+            .is_ok_and(|addons| !addon_targets(addons, &meta.kind, video).is_empty())
+        {
+            return true;
+        }
+        if self
+            .plugin_groups(&meta.kind)
+            .is_ok_and(|groups| !groups.is_empty())
+        {
+            return true;
+        }
+        let episode = meta.videos.iter().find(|episode| episode.id == video);
+        let (season, number) = episode.map_or((None, None), |episode| (episode.season, episode.episode));
+        if !self
+            .tracking()
+            .server_sources(&meta.kind, video, season, number)
+            .is_empty()
+        {
+            return true;
+        }
+        self.usenet_stream_target(meta, video).is_some()
+    }
+
     /// The search for a title or episode, joined or started. Must be called on the app's runtime.
     /// `force` is the Refresh button: held results are dropped and caches in front of the addons
     /// are asked to answer afresh.
