@@ -8,6 +8,11 @@ LISTED = re.compile(rf"({IDENT}): test")
 LIST_SUMMARY = re.compile(r"(\d+) tests?, (\d+) benchmarks?")
 RUNNING = re.compile(r"running (\d+) tests?")
 RESULT = re.compile(rf"test ({IDENT}) \.\.\. (ok|FAILED|ignored(?:, .*)?)")
+# Only a line number from the known fixture can leave the runner. Never copy panic text.
+CATALOG_PANIC = re.compile(
+    r"thread '(desktop::catalog_fixture::real_desktop_[A-Za-z0-9_]+)' (?:\([0-9]+\) )?"
+    r"panicked at src/desktop/catalog_fixture\.rs:([1-9][0-9]{0,4}):[0-9]+:"
+)
 SUMMARY = re.compile(
     r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
     r"(\d+) ignored; (\d+) measured; (\d+) filtered out; finished in [0-9.]+s"
@@ -48,6 +53,7 @@ def verify(expected, output, exit_code):
     if len(expected)>MAX_JOURNEYS or len(expected) != len(set(expected)) or any(len(x)>MAX_IDENTIFIER or re.fullmatch(IDENT, x) is None for x in expected):
         raise ValueError("invalid-discovery-identifiers")
     outcomes, runs, sums = {}, [], []
+    catalog_lines = {}
     for line in output.splitlines():
         if m := RESULT.fullmatch(line):
             name, status = m.groups()
@@ -60,6 +66,9 @@ def verify(expected, output, exit_code):
             runs.append(int(m.group(1)))
         elif m := SUMMARY.fullmatch(line):
             sums.append(m.groups())
+        elif m := CATALOG_PANIC.fullmatch(line):
+            if outcomes.get(m.group(1)) == "FAILED":
+                catalog_lines.setdefault(m.group(1), int(m.group(2)))
         elif line.startswith("test result:") or (line.startswith("test ") and " ... " in line):
             raise ValueError("malformed-result")
         # Panic/log text is never serialized or printed.
@@ -75,11 +84,15 @@ def verify(expected, output, exit_code):
     ):
         raise ValueError("inconsistent-summary")
     ok = exit_code == 0 and summary == "ok" and passed == len(expected) and failed == ignored == 0
+    journeys = [{"identifier": name, "status": outcomes[name]} for name in sorted(outcomes)]
+    for row in journeys:
+        if row["identifier"] in catalog_lines:
+            row["catalog_fixture_line"] = catalog_lines[row["identifier"]]
     return {
         "passed": ok, "discovered": len(expected), "passed_count": passed,
         "failed_count": failed, "ignored_count": ignored, "measured_count": measured,
         "filtered_count": filtered, "exit_code": exit_code,
-        "journeys": [{"identifier": name, "status": outcomes[name]} for name in sorted(outcomes)],
+        "journeys": journeys,
     }
 
 def emit(data):

@@ -41,6 +41,22 @@ class ParserTests(unittest.TestCase):
         r=verify(self.names, self.ok+"synthetic arbitrary message never copied\n",0)
         self.assertNotIn("synthetic",str(r))
 
+    def test_catalog_failure_only_reports_fixture_line(self):
+        name = "desktop::catalog_fixture::real_desktop_search_and_addon_management"
+        panic = f"thread '{name}' (123) panicked at src/desktop/catalog_fixture.rs:705:9:"
+        failed = output([name], ["FAILED"])
+        text = failed.replace("test result:", f"failures:\n{panic}\nprivate message\ntest result:")
+        result = verify([name], text, 101)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["journeys"], [
+            {"identifier": name, "status": "FAILED", "catalog_fixture_line": 705}
+        ])
+        self.assertNotIn("private", str(result))
+        for invalid in (panic + " private", panic.replace("src/", "/private/src/"),
+                        panic.replace(name, name + "_other")):
+            self.assertEqual(verify([name], text.replace(panic, invalid), 101),
+                             verify([name], failed, 101))
+        self.assertEqual(verify([name], output([name]) + panic, 0), verify([name], output([name]), 0))
 
     def test_interleaved_result_remains_unresolved(self):
         line=f"test {self.names[0]} ... ok"
