@@ -64,14 +64,15 @@ impl DownloadQueue {
         self.torrents.get(&item.id).copied()
     }
 
-    /// `applyItems`.
-    fn show(&mut self, items: Vec<DownloadItem>, seen: Option<HashMap<String, Seen>>, open: bool) {
+    /// `applyItems`. Returns whether any download finished in this update.
+    fn show(&mut self, items: Vec<DownloadItem>, seen: Option<HashMap<String, Seen>>, open: bool) -> bool {
         let finished = |item: &DownloadItem| {
             let before = self.items.iter().find(|before| before.id == item.id);
             item.status == DownloadStatus::Completed
                 && before.is_some_and(|before| before.status != DownloadStatus::Completed)
         };
-        self.unseen = !open && (self.unseen || items.iter().any(finished));
+        let ended = items.iter().any(finished);
+        self.unseen = !open && (self.unseen || ended);
         self.speeds.retain(|id, _| {
             let mut items = items.iter();
             items.any(|item| item.id == *id && item.status == DownloadStatus::Downloading)
@@ -98,6 +99,7 @@ impl DownloadQueue {
         if let Some(seen) = seen {
             self.seen = seen;
         }
+        ended
     }
 
     /// Ends the transfers where they are, before the app closes.
@@ -162,10 +164,14 @@ impl Player {
                     if !queue.open.as_ref().is_some_and(|open| open.is(&followed)) {
                         return false;
                     }
+                    let mut ended = false;
                     if let Ok(Ok((items, seen))) = read {
-                        queue.show(items, seen, shown);
+                        ended = queue.show(items, seen, shown);
                         queue.torrents = followed.torrents();
                         cx.notify();
+                    }
+                    if ended {
+                        v.read_title_again(cx);
                     }
                     true
                 });
@@ -461,15 +467,15 @@ mod tests {
         let mut queue = DownloadQueue::default();
         let show =
             |queue: &mut DownloadQueue, status, open| queue.show(vec![item("a", status, 0, 0)], None, open);
-        show(&mut queue, Completed, false);
+        assert!(!show(&mut queue, Completed, false));
         assert!(!queue.unseen, "it was there before");
-        show(&mut queue, Downloading, false);
+        assert!(!show(&mut queue, Downloading, false));
         assert!(queue.running());
-        show(&mut queue, Completed, false);
+        assert!(show(&mut queue, Completed, false));
         assert!(queue.unseen && !queue.running());
-        show(&mut queue, Completed, false);
+        assert!(!show(&mut queue, Completed, false));
         assert!(queue.unseen);
-        show(&mut queue, Completed, true);
+        assert!(!show(&mut queue, Completed, true));
         assert!(!queue.unseen);
     }
 

@@ -252,7 +252,12 @@ impl Player {
         if open && news.contains(&Event::Outcomes) {
             self.show_outcomes(cx);
         }
-        if open && (news.contains(&Event::Accounts) || news.contains(&Event::Ratings)) {
+        if open
+            && (news.contains(&Event::Accounts)
+                || news.contains(&Event::Ratings)
+                || news.contains(&Event::Plugins)
+                || news.contains(&Event::Usenet))
+        {
             self.read_title_again(cx);
         }
         open
@@ -357,7 +362,7 @@ impl Player {
                 self.refresh_library(cx);
                 self.refresh_list_manager();
             }
-            Page::Details(_) if titles => self.read_title_again(cx),
+            Page::Details(_) if titles || news.addons || news.servers => self.read_title_again(cx),
             page if news.collections && library::editor::is_list(&page) => self.refresh_collections(cx),
             Page::Setting(page) if news.settings || news.home || news.collections || news.addons => {
                 settings::reread(self, &page, cx)
@@ -434,5 +439,103 @@ impl Player {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui::{HeadlessAppContext, px, size};
+    use nuvio_storage::StoredAddon;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Instant,
+    };
+
+    #[test]
+    #[ignore = "native details availability refresh; run tools/verify-desktop.sh"]
+    fn real_desktop_details_enables_play_when_addon_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = Host::configured(&root, "", "").unwrap();
+        let data = rt().block_on(host.select(1, "")).unwrap();
+        let meta = Arc::new(MetaDetails {
+            id: "tt0000001".into(),
+            kind: "movie".into(),
+            name: "Fixture movie".into(),
+            ..Default::default()
+        });
+        let initial = data.details_state(&meta).unwrap();
+        assert_eq!(initial.target.as_deref(), Some("tt0000001"));
+        assert!(!initial.can_play && !initial.can_stream);
+
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_platform::current_platform(true).text_system(),
+            Arc::new(crate::assets::Assets),
+            gpui_platform::current_headless_renderer,
+        );
+        app.update(|cx| crate::assets::load_fonts(cx));
+        let (title, open_data) = (meta.clone(), data.clone());
+        let win = app
+            .open_window(size(px(1024.), px(640.)), move |w, cx| {
+                cx.new(|cx| {
+                    let mut v = Player::new(w, cx);
+                    v.desktop = Some(Desktop::new());
+                    v.app().data = Some(open_data);
+                    v.app().navigate(Page::Details(title), false);
+                    v.app().details = initial;
+                    v.start_tracking(cx);
+                    v
+                })
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = r#"{"id":"org.fixture.stream","name":"Fixture","version":"1.0.0","resources":["stream"],"types":["movie"]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let addon = StoredAddon {
+            manifest_url: url.clone(),
+            user_set_name: None,
+            enabled: true,
+            manifest: None,
+        };
+        data.db.save_addons(1, &[addon]).unwrap();
+        rt().spawn(data.read_manifests(vec![url]));
+
+        let start = Instant::now();
+        loop {
+            app.run_until_parked();
+            app.advance_clock(SETTLE);
+            app.run_until_parked();
+            let ready = app
+                .update_window(win.into(), |root, _, cx| {
+                    let player = root.downcast::<Player>().ok().unwrap().read(cx);
+                    let details = &player.desktop.as_ref().unwrap().details;
+                    details.can_play && details.can_stream
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "details play availability never refreshed after addon manifest arrived"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
     }
 }
